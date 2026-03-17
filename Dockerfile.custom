@@ -1,0 +1,81 @@
+# Multi-stage build: compile + package in one Dockerfile
+# Stage 1: Build the WAR with Maven
+FROM maven:3.9-eclipse-temurin-21 AS builder
+WORKDIR /build
+COPY pom.xml .
+# Download dependencies first (cache layer)
+RUN mvn dependency:go-offline -B || true
+COPY src ./src
+RUN mvn clean package -DskipTests -B
+
+# Stage 2: Use the original Dockerfile's runtime setup
+ARG COMMIT_SHA=unknown
+ARG APP_VERSION=0.0.0-custom
+ARG APP_DIR=/opt/owasp/dependency-track/
+ARG DATA_DIR=/data/
+ARG UID=1000
+ARG GID=1000
+ARG WAR_FILENAME=dependency-track-apiserver.jar
+
+FROM eclipse-temurin:25.0.2_10-jre-jammy@sha256:a6884e6a0bac63e9a05958ab70484380c631e4f1e89f06da93744630035103ea AS jre-build
+
+FROM debian:stable-slim
+
+ARG COMMIT_SHA
+ARG APP_VERSION
+ARG APP_DIR
+ARG DATA_DIR
+ARG UID
+ARG GID
+ARG WAR_FILENAME
+
+ENV TZ=Etc/UTC \
+    LOGGING_LEVEL=INFO \
+    JAVA_OPTIONS="-XX:+UseG1GC -XX:+UseStringDeduplication -XX:MaxRAMPercentage=80.0 -XX:MaxGCPauseMillis=250" \
+    EXTRA_JAVA_OPTIONS="" \
+    CONTEXT="/" \
+    WAR_FILENAME=${WAR_FILENAME} \
+    JAVA_HOME=/opt/java/openjdk \
+    PATH="/opt/java/openjdk/bin:${PATH}" \
+    LANG=C.UTF-8 \
+    HOME=${DATA_DIR} \
+    DEFAULT_TEMPLATES_OVERRIDE_ENABLED=false \
+    DEFAULT_TEMPLATES_OVERRIDE_BASE_DIRECTORY=${DATA_DIR} \
+    LOGGING_CONFIG_PATH="logback.xml"
+
+RUN mkdir -p ${APP_DIR} ${DATA_DIR} \
+    && groupadd --system --gid ${GID} dtrack \
+    && useradd --system --no-user-group --gid dtrack --no-create-home --home-dir ${DATA_DIR} --comment "dtrack user" --shell /bin/false --uid ${UID} dtrack \
+    && chown -R dtrack:0 ${DATA_DIR} ${APP_DIR} \
+    && chmod -R g=u ${DATA_DIR} ${APP_DIR} \
+    && apt-get -yqq update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -yqq --no-install-recommends curl tini \
+    && rm -rf /var/lib/apt/lists/*
+
+USER ${UID}
+WORKDIR ${APP_DIR}
+
+COPY --from=jre-build --chown=${UID}:0 /opt/java/openjdk $JAVA_HOME
+COPY --from=builder --chown=${UID}:0 /build/target/${WAR_FILENAME} ./
+COPY --chown=${UID}:0 ./src/main/docker/logback-json.xml ./
+
+ENTRYPOINT ["/usr/bin/tini", "--"]
+
+CMD [ \
+    "/bin/sh", "-c", \
+    "exec java \
+        ${JAVA_OPTIONS} ${EXTRA_JAVA_OPTIONS} \
+        --add-opens java.base/java.util.concurrent=ALL-UNNAMED \
+        --sun-misc-unsafe-memory-access=allow \
+        -Dlogback.configurationFile=${LOGGING_CONFIG_PATH} \
+        -DdependencyTrack.logging.level=${LOGGING_LEVEL} \
+        -jar ${WAR_FILENAME} \
+        -context ${CONTEXT}" \
+]
+
+EXPOSE 8080
+
+HEALTHCHECK --interval=30s --start-period=60s --timeout=5s CMD [ \
+    "/bin/sh", "-c", \
+    "curl -f -s --max-time 3 --noproxy '*' -o /dev/null http://127.0.0.1:8080${CONTEXT}health" \
+]
